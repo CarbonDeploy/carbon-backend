@@ -12,7 +12,6 @@ import * as dotenv from 'dotenv';
 import { ConfigService } from '@nestjs/config';
 import { BlockchainType, DeploymentService, NATIVE_TOKEN } from '../deployment/deployment.service';
 import { CodexService } from '../codex/codex.service';
-import { CoinMarketCapService } from '../coinmarketcap/coinmarketcap.service';
 
 dotenv.config();
 
@@ -26,7 +25,6 @@ async function main() {
   const config = new ConfigService();
   const deploymentService = new DeploymentService(config);
   const codex = new CodexService(config);
-  const coinmarketcap = new CoinMarketCapService(config);
   const deployment = deploymentService.getDeploymentByBlockchainType(blockchainType);
   const tokenMap = deploymentService.getLowercaseTokenMap(deployment);
 
@@ -63,7 +61,7 @@ async function main() {
            SELECT extract(epoch FROM timestamp)::bigint AS start,
                   coalesce(extract(epoch FROM lead(timestamp) OVER (ORDER BY timestamp))::bigint, $3) AS "end"
            FROM "historic-quotes"
-           WHERE "blockchainType" = $1 AND "tokenAddress" = $2 AND provider IN ('codex', 'coinmarketcap')
+           WHERE "blockchainType" = $1 AND "tokenAddress" = $2 AND provider = 'codex'
              AND timestamp > now() - interval '1 year'
          ) t WHERE "end" - start > $4`,
         [chain, address, now, MIN_GAP_SECONDS],
@@ -88,31 +86,17 @@ async function main() {
       const fetchAddress = isNative ? chainDeployment.nativeTokenAlias.toLowerCase() : address;
       const quotes =
         (await codex.getHistoricalQuotes(chainDeployment, [fetchAddress], start + 1, end - 1))[fetchAddress] || [];
-      let rows = quotes.filter((q) => q.usd && q.timestamp > start && q.timestamp < end);
-      let provider = 'codex';
-
-      // Codex has no bars for some tokens (e.g. USDT, which it prices everything against)
-      if (rows.length === 0) {
-        try {
-          const cmc = (await coinmarketcap.getHistoricalQuotes([address], start + 1, end - 1, chain))[address] || [];
-          rows = cmc
-            .map((q) => ({ usd: q.price, timestamp: q.timestamp }))
-            .filter((q) => q.usd && q.timestamp > start && q.timestamp < end);
-          provider = 'coinmarketcap';
-        } catch (error) {
-          console.error(`CoinMarketCap fallback failed for ${label}: ${error.message}`);
-        }
-      }
+      const rows = quotes.filter((q) => q.usd && q.timestamp > start && q.timestamp < end);
 
       if (rows.length > 0) {
-        const values = rows.map((_, i) => `($1, $2, $3, $${i * 2 + 4}, to_timestamp($${i * 2 + 5}))`).join(',');
+        const values = rows.map((_, i) => `($1, $2, 'codex', $${i * 2 + 3}, to_timestamp($${i * 2 + 4}))`).join(',');
         await dataSource.query(
           `INSERT INTO "historic-quotes" ("blockchainType", "tokenAddress", provider, usd, timestamp) VALUES ${values}`,
-          [chain, address, provider, ...rows.flatMap((q) => [`${q.usd}`, q.timestamp])],
+          [chain, address, ...rows.flatMap((q) => [`${q.usd}`, q.timestamp])],
         );
         inserted += rows.length;
       }
-      console.log(`Backfilled ${rows.length} points from ${provider} for ${label}`);
+      console.log(`Backfilled ${rows.length} points for ${label}`);
     }
 
     console.log(`Done: ${targets.size} tokens checked, ${inserted} points inserted${dryRun ? ' (dry run)' : ''}`);
