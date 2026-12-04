@@ -16,7 +16,6 @@ import { CodexService } from '../codex/codex.service';
 dotenv.config();
 
 const MIN_GAP_SECONDS = 24 * 60 * 60;
-const CHUNK_SECONDS = 30 * MIN_GAP_SECONDS;
 
 async function main() {
   const args = process.argv.slice(2);
@@ -85,14 +84,8 @@ async function main() {
       const chainDeployment = deploymentService.getDeploymentByBlockchainType(chain);
       const isNative = address === NATIVE_TOKEN.toLowerCase() && chainDeployment.nativeTokenAlias;
       const fetchAddress = isNative ? chainDeployment.nativeTokenAlias.toLowerCase() : address;
-      // Codex can return nothing for a long range it does have data for, so ask in chunks
-      const quotes = [];
-      for (let from = start + 1; from < end; from += CHUNK_SECONDS) {
-        const to = Math.min(from + CHUNK_SECONDS, end - 1);
-        quotes.push(
-          ...((await codex.getHistoricalQuotes(chainDeployment, [fetchAddress], from, to))[fetchAddress] || []),
-        );
-      }
+      const quotes =
+        (await codex.getHistoricalQuotes(chainDeployment, [fetchAddress], start + 1, end - 1))[fetchAddress] || [];
       const rows = quotes.filter((q) => q.usd && q.timestamp > start && q.timestamp < end);
 
       if (rows.length > 0) {
