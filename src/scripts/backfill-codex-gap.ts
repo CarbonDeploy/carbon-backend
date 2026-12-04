@@ -54,26 +54,39 @@ async function main() {
     let inserted = 0;
 
     for (const { chain, address } of targets.values()) {
-      const [{ last }] = await dataSource.query(
-        `SELECT extract(epoch FROM max(timestamp))::bigint AS last FROM "historic-quotes"
-         WHERE "blockchainType" = $1 AND "tokenAddress" = $2 AND provider = 'codex'`,
-        [chain, address],
+      // Gaps between consecutive points in the last year, plus the open gap up to now.
+      // No history at all is the seeding job's case, not a gap.
+      const gaps: { start: string; end: string }[] = await dataSource.query(
+        `SELECT start, "end" FROM (
+           SELECT extract(epoch FROM timestamp)::bigint AS start,
+                  coalesce(extract(epoch FROM lead(timestamp) OVER (ORDER BY timestamp))::bigint, $3) AS "end"
+           FROM "historic-quotes"
+           WHERE "blockchainType" = $1 AND "tokenAddress" = $2 AND provider = 'codex'
+             AND timestamp > now() - interval '1 year'
+         ) t WHERE "end" - start > $4`,
+        [chain, address, now, MIN_GAP_SECONDS],
       );
-      // No history at all is the seeding job's case, not a gap
-      if (!last || now - Number(last) < MIN_GAP_SECONDS) continue;
 
-      const from = Number(last) + 1;
-      const label = `${chain} ${address} from ${new Date(from * 1000).toISOString()}`;
+      for (const gap of gaps) {
+        await backfillGap(chain, address, Number(gap.start), Number(gap.end));
+      }
+    }
+
+    async function backfillGap(chain: BlockchainType, address: string, start: number, end: number) {
+      const label = `${chain} ${address} ${new Date(start * 1000).toISOString()} -> ${new Date(
+        end * 1000,
+      ).toISOString()}`;
       if (dryRun) {
         console.log(`[dry-run] would backfill ${label}`);
-        continue;
+        return;
       }
 
       const chainDeployment = deploymentService.getDeploymentByBlockchainType(chain);
       const isNative = address === NATIVE_TOKEN.toLowerCase() && chainDeployment.nativeTokenAlias;
       const fetchAddress = isNative ? chainDeployment.nativeTokenAlias.toLowerCase() : address;
-      const quotes = (await codex.getHistoricalQuotes(chainDeployment, [fetchAddress], from, now))[fetchAddress] || [];
-      const rows = quotes.filter((q) => q.usd && q.timestamp > Number(last));
+      const quotes =
+        (await codex.getHistoricalQuotes(chainDeployment, [fetchAddress], start + 1, end - 1))[fetchAddress] || [];
+      const rows = quotes.filter((q) => q.usd && q.timestamp > start && q.timestamp < end);
 
       if (rows.length > 0) {
         const values = rows.map((_, i) => `($1, $2, 'codex', $${i * 2 + 3}, to_timestamp($${i * 2 + 4}))`).join(',');
